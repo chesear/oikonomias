@@ -1,0 +1,1360 @@
+# Personal Spending Tracker — Expo Project
+# ==========================================
+# SETUP INSTRUCTIONS
+# ==========================================
+# 1. Install Node.js (https://nodejs.org)
+# 2. Run: npx create-expo-app SpendingTracker --template blank
+# 3. cd SpendingTracker
+# 4. Install dependencies:
+#    npx expo install expo-local-authentication expo-secure-store expo-camera
+#    npx expo install expo-file-system expo-image-picker expo-sharing
+#    npx expo install expo-sqlite expo-notifications
+#    npx expo install @react-navigation/native @react-navigation/bottom-tabs
+#    npx expo install @react-navigation/stack react-native-screens
+#    npx expo install react-native-safe-area-context react-native-gesture-handler
+#    npx expo install victory-native react-native-svg
+#    npm install react-native-chart-kit
+# 5. Replace all files below into the project directory
+# 6. Run: npx expo start
+#    Scan QR code with Expo Go app (Android) OR build APK:
+#    npx expo run:android
+# 7. On first launch, enter your Anthropic API key when prompted
+#
+# NOTE: For SQLCipher encryption, also run:
+#    npx expo install @margelo/react-native-quick-sqlite
+#    (requires expo prebuild / bare workflow for native modules)
+# ==========================================
+
+
+# ==========================================
+# FILE: app.json
+# ==========================================
+{
+  "expo": {
+    "name": "Spending Tracker",
+    "slug": "spending-tracker",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "splash": {
+      "backgroundColor": "#ffffff"
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#ffffff"
+      },
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.USE_BIOMETRIC",
+        "android.permission.USE_FINGERPRINT"
+      ]
+    },
+    "plugins": [
+      ["expo-camera", { "cameraPermission": "Allow Spending Tracker to use your camera to scan receipts." }],
+      ["expo-local-authentication"],
+      ["expo-secure-store"]
+    ]
+  }
+}
+
+
+# ==========================================
+# FILE: App.js
+# ==========================================
+import React, { useEffect, useState } from 'react';
+import { NavigationContainer } from '@react-navigation/native';
+import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
+import { createStackNavigator } from '@react-navigation/stack';
+import { Ionicons } from '@expo/vector-icons';
+import { StatusBar } from 'expo-status-bar';
+import { View, ActivityIndicator } from 'react-native';
+
+import { initDatabase } from './src/database/db';
+import { checkBiometricAuth } from './src/utils/auth';
+import { checkAndDeleteExpiredPhotos } from './src/utils/photoManager';
+
+import LockScreen from './src/screens/LockScreen';
+import ApiKeySetup from './src/screens/ApiKeySetup';
+import DashboardScreen from './src/screens/DashboardScreen';
+import AddEntryScreen from './src/screens/AddEntryScreen';
+import HistoryScreen from './src/screens/HistoryScreen';
+import ReportsScreen from './src/screens/ReportsScreen';
+import TransactionDetailScreen from './src/screens/TransactionDetailScreen';
+
+const Tab = createBottomTabNavigator();
+const Stack = createStackNavigator();
+
+function MainTabs() {
+  return (
+    <Tab.Navigator
+      screenOptions={({ route }) => ({
+        tabBarIcon: ({ focused, color, size }) => {
+          const icons = {
+            Dashboard: focused ? 'home' : 'home-outline',
+            'Add Entry': focused ? 'add-circle' : 'add-circle-outline',
+            History: focused ? 'list' : 'list-outline',
+            Reports: focused ? 'bar-chart' : 'bar-chart-outline',
+          };
+          return <Ionicons name={icons[route.name]} size={size} color={color} />;
+        },
+        tabBarActiveTintColor: '#4F46E5',
+        tabBarInactiveTintColor: 'gray',
+        headerStyle: { backgroundColor: '#4F46E5' },
+        headerTintColor: '#fff',
+        headerTitleStyle: { fontWeight: 'bold' },
+      })}
+    >
+      <Tab.Screen name="Dashboard" component={DashboardScreen} />
+      <Tab.Screen name="Add Entry" component={AddEntryScreen} />
+      <Tab.Screen name="History" component={HistoryScreen} />
+      <Tab.Screen name="Reports" component={ReportsScreen} />
+    </Tab.Navigator>
+  );
+}
+
+export default function App() {
+  const [appState, setAppState] = useState('loading'); // loading | setup | locked | ready
+
+  useEffect(() => {
+    async function initialize() {
+      await initDatabase();
+      await checkAndDeleteExpiredPhotos();
+      const { needsApiKey } = await import('./src/utils/auth');
+      const apiKeyMissing = await needsApiKey();
+      if (apiKeyMissing) { setAppState('setup'); return; }
+      setAppState('locked');
+    }
+    initialize();
+  }, []);
+
+  if (appState === 'loading') {
+    return (
+      <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
+        <ActivityIndicator size="large" color="#4F46E5" />
+      </View>
+    );
+  }
+
+  if (appState === 'setup') {
+    return <ApiKeySetup onComplete={() => setAppState('locked')} />;
+  }
+
+  if (appState === 'locked') {
+    return <LockScreen onUnlock={() => setAppState('ready')} />;
+  }
+
+  return (
+    <NavigationContainer>
+      <StatusBar style="light" />
+      <Stack.Navigator screenOptions={{ headerShown: false }}>
+        <Stack.Screen name="Main" component={MainTabs} />
+        <Stack.Screen
+          name="TransactionDetail"
+          component={TransactionDetailScreen}
+          options={{ headerShown: true, title: 'Transaction Detail',
+            headerStyle: { backgroundColor: '#4F46E5' }, headerTintColor: '#fff' }}
+        />
+      </Stack.Navigator>
+    </NavigationContainer>
+  );
+}
+
+
+# ==========================================
+# FILE: src/database/db.js
+# ==========================================
+import * as SQLite from 'expo-sqlite';
+
+let db;
+
+export function initDatabase() {
+  return new Promise((resolve, reject) => {
+    db = SQLite.openDatabase('spending_tracker.db');
+    db.transaction(tx => {
+      tx.executeSql(`CREATE TABLE IF NOT EXISTS transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        vendor TEXT NOT NULL,
+        amount REAL NOT NULL,
+        date TEXT NOT NULL,
+        category TEXT NOT NULL,
+        notes TEXT,
+        photo_path TEXT,
+        photo_scheduled_delete INTEGER DEFAULT 0,
+        photo_protected INTEGER DEFAULT 0,
+        photo_delete_after TEXT,
+        created_at TEXT DEFAULT (datetime('now'))
+      );`);
+    }, reject, resolve);
+  });
+}
+
+export function getDb() { return db; }
+
+export function addTransaction(data) {
+  return new Promise((resolve, reject) => {
+    db.transaction(tx => {
+      tx.executeSql(
+        `INSERT INTO transactions (vendor, amount, date, category, notes, photo_path, photo_delete_after)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [data.vendor, data.amount, data.date, data.category,
+         data.notes || '', data.photo_path || null, data.photo_delete_after || null],
+        (_, result) => resolve(result.insertId),
+        (_, err) => reject(err)
+      );
+    });
+  });
+}
+
+export function getAllTransactions() {
+  return new Promise((resolve, reject) => {
+    db.transaction(tx => {
+      tx.executeSql('SELECT * FROM transactions ORDER BY date DESC, created_at DESC',
+        [], (_, { rows }) => resolve(rows._array), (_, err) => reject(err));
+    });
+  });
+}
+
+export function getTransactionsByDateRange(startDate, endDate) {
+  return new Promise((resolve, reject) => {
+    db.transaction(tx => {
+      tx.executeSql(
+        'SELECT * FROM transactions WHERE date >= ? AND date <= ? ORDER BY date DESC',
+        [startDate, endDate],
+        (_, { rows }) => resolve(rows._array), (_, err) => reject(err)
+      );
+    });
+  });
+}
+
+export function updateTransaction(id, data) {
+  return new Promise((resolve, reject) => {
+    db.transaction(tx => {
+      tx.executeSql(
+        `UPDATE transactions SET vendor=?, amount=?, date=?, category=?, notes=? WHERE id=?`,
+        [data.vendor, data.amount, data.date, data.category, data.notes || '', id],
+        (_, result) => resolve(result), (_, err) => reject(err)
+      );
+    });
+  });
+}
+
+export function deleteTransaction(id) {
+  return new Promise((resolve, reject) => {
+    db.transaction(tx => {
+      tx.executeSql('DELETE FROM transactions WHERE id=?', [id],
+        (_, result) => resolve(result), (_, err) => reject(err));
+    });
+  });
+}
+
+export function updatePhotoStatus(id, { scheduled, protected: prot, deleteAfter }) {
+  return new Promise((resolve, reject) => {
+    db.transaction(tx => {
+      tx.executeSql(
+        `UPDATE transactions SET photo_scheduled_delete=?, photo_protected=?, photo_delete_after=? WHERE id=?`,
+        [scheduled ? 1 : 0, prot ? 1 : 0, deleteAfter || null, id],
+        (_, result) => resolve(result), (_, err) => reject(err)
+      );
+    });
+  });
+}
+
+export function getExpiredPhotos() {
+  return new Promise((resolve, reject) => {
+    const now = new Date().toISOString();
+    db.transaction(tx => {
+      tx.executeSql(
+        `SELECT id, photo_path FROM transactions
+         WHERE photo_path IS NOT NULL
+         AND photo_protected = 0
+         AND photo_scheduled_delete = 0
+         AND photo_delete_after IS NOT NULL
+         AND photo_delete_after <= ?`,
+        [now],
+        (_, { rows }) => resolve(rows._array), (_, err) => reject(err)
+      );
+    });
+  });
+}
+
+export function getPendingDeletionPhotos() {
+  return new Promise((resolve, reject) => {
+    const now = new Date().toISOString();
+    db.transaction(tx => {
+      tx.executeSql(
+        `SELECT id, vendor, date, photo_path, photo_delete_after FROM transactions
+         WHERE photo_path IS NOT NULL
+         AND photo_scheduled_delete = 1
+         AND photo_protected = 0
+         AND photo_delete_after <= ?`,
+        [now],
+        (_, { rows }) => resolve(rows._array), (_, err) => reject(err)
+      );
+    });
+  });
+}
+
+
+# ==========================================
+# FILE: src/utils/auth.js
+# ==========================================
+import * as SecureStore from 'expo-secure-store';
+import * as LocalAuthentication from 'expo-local-authentication';
+
+const API_KEY_STORE = 'anthropic_api_key';
+
+export async function needsApiKey() {
+  const key = await SecureStore.getItemAsync(API_KEY_STORE);
+  return !key;
+}
+
+export async function saveApiKey(key) {
+  await SecureStore.setItemAsync(API_KEY_STORE, key);
+}
+
+export async function getApiKey() {
+  return await SecureStore.getItemAsync(API_KEY_STORE);
+}
+
+export async function deleteApiKey() {
+  await SecureStore.deleteItemAsync(API_KEY_STORE);
+}
+
+export async function checkBiometricAuth() {
+  const compatible = await LocalAuthentication.hasHardwareAsync();
+  const enrolled = await LocalAuthentication.isEnrolledAsync();
+  if (!compatible || !enrolled) return { success: true, fallback: true };
+  const result = await LocalAuthentication.authenticateAsync({
+    promptMessage: 'Unlock Spending Tracker',
+    fallbackLabel: 'Use PIN',
+    disableDeviceFallback: false,
+  });
+  return result;
+}
+
+
+# ==========================================
+# FILE: src/utils/photoManager.js
+# ==========================================
+import * as FileSystem from 'expo-file-system';
+import { getExpiredPhotos, getPendingDeletionPhotos, updatePhotoStatus } from '../database/db';
+
+const PHOTO_DIR = FileSystem.documentDirectory + 'receipts/';
+const WEEKS_5 = 35 * 24 * 60 * 60 * 1000;
+const GRACE_HOURS = 48 * 60 * 60 * 1000;
+
+export async function ensurePhotoDir() {
+  const info = await FileSystem.getInfoAsync(PHOTO_DIR);
+  if (!info.exists) await FileSystem.makeDirectoryAsync(PHOTO_DIR, { intermediates: true });
+}
+
+export async function saveReceiptPhoto(uri) {
+  await ensurePhotoDir();
+  const filename = `receipt_${Date.now()}.jpg`;
+  const dest = PHOTO_DIR + filename;
+  await FileSystem.copyAsync({ from: uri, to: dest });
+  const deleteAfter = new Date(Date.now() + WEEKS_5).toISOString();
+  return { path: dest, deleteAfter };
+}
+
+export async function deletePhotoFile(path) {
+  if (!path) return;
+  try {
+    const info = await FileSystem.getInfoAsync(path);
+    if (info.exists) await FileSystem.deleteAsync(path, { idempotent: true });
+  } catch (e) { console.log('Photo delete error:', e); }
+}
+
+export async function checkAndDeleteExpiredPhotos() {
+  try {
+    // Stage 1: Find newly expired photos, schedule them (48hr grace)
+    const expired = await getExpiredPhotos();
+    for (const row of expired) {
+      const deleteAfter = new Date(Date.now() + GRACE_HOURS).toISOString();
+      await updatePhotoStatus(row.id, { scheduled: true, protected: false, deleteAfter });
+    }
+
+    // Stage 2: Execute deletions past the grace period
+    const pending = await getPendingDeletionPhotos();
+    let deleted = 0;
+    for (const row of pending) {
+      await deletePhotoFile(row.photo_path);
+      await updatePhotoStatus(row.id, { scheduled: false, protected: false, deleteAfter: null });
+      deleted++;
+    }
+
+    return { staged: expired.length, deleted, pendingDeletion: pending };
+  } catch (e) {
+    console.log('Photo cleanup error:', e);
+    return { staged: 0, deleted: 0, pendingDeletion: [] };
+  }
+}
+
+export async function protectPhoto(id) {
+  await updatePhotoStatus(id, { scheduled: false, protected: true, deleteAfter: null });
+}
+
+export async function unprotectPhoto(id, originalCaptureDate) {
+  const deleteAfter = new Date(new Date(originalCaptureDate).getTime() + WEEKS_5).toISOString();
+  await updatePhotoStatus(id, { scheduled: false, protected: false, deleteAfter });
+}
+
+
+# ==========================================
+# FILE: src/utils/receiptParser.js
+# ==========================================
+import { getApiKey } from './auth';
+import * as FileSystem from 'expo-file-system';
+
+export const CATEGORIES = ['Gas', 'Groceries', 'Eating Out', 'Household', 'Other'];
+
+export async function parseReceiptImage(imageUri) {
+  const apiKey = await getApiKey();
+  if (!apiKey) throw new Error('No API key found');
+
+  const base64 = await FileSystem.readAsStringAsync(imageUri, {
+    encoding: FileSystem.EncodingType.Base64,
+  });
+
+  const response = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model: 'claude-opus-4-5',
+      max_tokens: 500,
+      messages: [{
+        role: 'user',
+        content: [
+          {
+            type: 'image',
+            source: { type: 'base64', media_type: 'image/jpeg', data: base64 },
+          },
+          {
+            type: 'text',
+            text: `Analyze this receipt image and extract the following information.
+Respond ONLY with a valid JSON object, no markdown, no explanation.
+{
+  "vendor": "store or restaurant name",
+  "amount": 12.34,
+  "date": "YYYY-MM-DD",
+  "category": "one of: Gas, Groceries, Eating Out, Household, Other"
+}
+If you cannot determine a value, use null. For date, use today if not visible.
+For category, infer from the vendor type.`,
+          },
+        ],
+      }],
+    }),
+  });
+
+  if (!response.ok) {
+    const err = await response.json();
+    throw new Error(err.error?.message || 'API error');
+  }
+
+  const data = await response.json();
+  const text = data.content[0]?.text || '';
+  try {
+    const clean = text.replace(/```json|```/g, '').trim();
+    return JSON.parse(clean);
+  } catch {
+    throw new Error('Could not parse receipt data from response');
+  }
+}
+
+
+# ==========================================
+# FILE: src/utils/csvExport.js
+# ==========================================
+import * as Sharing from 'expo-sharing';
+import * as FileSystem from 'expo-file-system';
+import { getTransactionsByDateRange } from '../database/db';
+
+export async function exportMonthlyCSV(year, month) {
+  const startDate = `${year}-${String(month).padStart(2, '0')}-01`;
+  const lastDay = new Date(year, month, 0).getDate();
+  const endDate = `${year}-${String(month).padStart(2, '0')}-${lastDay}`;
+
+  const transactions = await getTransactionsByDateRange(startDate, endDate);
+  if (transactions.length === 0) throw new Error('No transactions found for this period');
+
+  const header = 'Date,Vendor,Category,Amount,Notes\n';
+  const rows = transactions.map(t =>
+    `${t.date},"${t.vendor.replace(/"/g, '""')}",${t.category},${t.amount.toFixed(2)},"${(t.notes || '').replace(/"/g, '""')}"`
+  ).join('\n');
+
+  const monthName = new Date(year, month - 1).toLocaleString('default', { month: 'long' });
+  const filename = `spending_${monthName}_${year}.csv`;
+  const path = FileSystem.documentDirectory + filename;
+
+  await FileSystem.writeAsStringAsync(path, header + rows, {
+    encoding: FileSystem.EncodingType.UTF8,
+  });
+
+  const canShare = await Sharing.isAvailableAsync();
+  if (canShare) {
+    await Sharing.shareAsync(path, {
+      mimeType: 'text/csv',
+      dialogTitle: `Share ${monthName} ${year} Spending Report`,
+    });
+  } else {
+    throw new Error('Sharing not available on this device');
+  }
+
+  return { count: transactions.length, filename };
+}
+
+
+# ==========================================
+# FILE: src/screens/ApiKeySetup.js
+# ==========================================
+import React, { useState } from 'react';
+import { View, Text, TextInput, TouchableOpacity, StyleSheet, Alert, KeyboardAvoidingView, Platform } from 'react-native';
+import { saveApiKey } from '../utils/auth';
+
+export default function ApiKeySetup({ onComplete }) {
+  const [key, setKey] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  async function handleSave() {
+    const trimmed = key.trim();
+    if (!trimmed.startsWith('sk-ant-')) {
+      Alert.alert('Invalid Key', 'Anthropic API keys start with "sk-ant-". Please check your key.');
+      return;
+    }
+    setLoading(true);
+    try {
+      await saveApiKey(trimmed);
+      onComplete();
+    } catch (e) {
+      Alert.alert('Error', 'Could not save API key. Please try again.');
+    } finally { setLoading(false); }
+  }
+
+  return (
+    <KeyboardAvoidingView style={s.container} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <View style={s.inner}>
+        <Text style={s.title}>Welcome to Spending Tracker</Text>
+        <Text style={s.subtitle}>Enter your Anthropic API key to enable receipt scanning. Your key is stored securely on this device and never transmitted anywhere except Anthropic's servers.</Text>
+        <Text style={s.label}>API Key</Text>
+        <TextInput
+          style={s.input}
+          value={key}
+          onChangeText={setKey}
+          placeholder="sk-ant-..."
+          autoCapitalize="none"
+          autoCorrect={false}
+          secureTextEntry
+        />
+        <Text style={s.hint}>Get your API key at console.anthropic.com</Text>
+        <TouchableOpacity style={[s.btn, (!key || loading) && s.btnDisabled]} onPress={handleSave} disabled={!key || loading}>
+          <Text style={s.btnText}>{loading ? 'Saving...' : 'Save & Continue'}</Text>
+        </TouchableOpacity>
+      </View>
+    </KeyboardAvoidingView>
+  );
+}
+
+const s = StyleSheet.create({
+  container: { flex: 1, backgroundColor: '#f8f9fa' },
+  inner: { flex: 1, padding: 24, justifyContent: 'center' },
+  title: { fontSize: 24, fontWeight: 'bold', color: '#1a1a2e', marginBottom: 12 },
+  subtitle: { fontSize: 14, color: '#666', marginBottom: 32, lineHeight: 21 },
+  label: { fontSize: 14, fontWeight: '600', color: '#333', marginBottom: 6 },
+  input: { borderWidth: 1, borderColor: '#ddd', borderRadius: 8, padding: 12, fontSize: 16, backgroundColor: '#fff', marginBottom: 8 },
+  hint: { fontSize: 12, color: '#999', marginBottom: 32 },
+  btn: { backgroundColor: '#4F46E5', padding: 16, borderRadius: 8, alignItems: 'center' },
+  btnDisabled: { opacity: 0.5 },
+  btnText: { color: '#fff', fontSize: 16, fontWeight: '600' },
+});
+
+
+# ==========================================
+# FILE: src/screens/LockScreen.js
+# ==========================================
+import React, { useEffect, useState } from 'react';
+import { View, Text, TouchableOpacity, StyleSheet, Alert } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { checkBiometricAuth } from '../utils/auth';
+
+export default function LockScreen({ onUnlock }) {
+  const [error, setError] = useState('');
+
+  useEffect(() => { attemptAuth(); }, []);
+
+  async function attemptAuth() {
+    setError('');
+    const result = await checkBiometricAuth();
+    if (result.success) { onUnlock(); }
+    else { setError('Authentication failed. Tap to try again.'); }
+  }
+
+  return (
+    <View style={s.container}>
+      <Ionicons name="lock-closed" size={64} color="#4F46E5" />
+      <Text style={s.title}>Spending Tracker</Text>
+      <Text style={s.subtitle}>Authentication required</Text>
+      {error ? <Text style={s.error}>{error}</Text> : null}
+      <TouchableOpacity style={s.btn} onPress={attemptAuth}>
+        <Ionicons name="finger-print" size={24} color="#fff" style={{ marginRight: 8 }} />
+        <Text style={s.btnText}>Unlock</Text>
+      </TouchableOpacity>
+    </View>
+  );
+}
+
+const s = StyleSheet.create({
+  container: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#f8f9fa', padding: 24 },
+  title: { fontSize: 28, fontWeight: 'bold', color: '#1a1a2e', marginTop: 16 },
+  subtitle: { fontSize: 16, color: '#666', marginTop: 8, marginBottom: 32 },
+  error: { color: '#dc2626', marginBottom: 16, textAlign: 'center' },
+  btn: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#4F46E5', padding: 16, paddingHorizontal: 32, borderRadius: 8 },
+  btnText: { color: '#fff', fontSize: 16, fontWeight: '600' },
+});
+
+
+# ==========================================
+# FILE: src/screens/DashboardScreen.js
+# ==========================================
+import React, { useState, useCallback } from 'react';
+import { View, Text, ScrollView, StyleSheet, TouchableOpacity, Alert } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
+import { Ionicons } from '@expo/vector-icons';
+import { getTransactionsByDateRange, getAllTransactions } from '../database/db';
+import { checkAndDeleteExpiredPhotos } from '../utils/photoManager';
+import { exportMonthlyCSV } from '../utils/csvExport';
+import { CATEGORIES } from '../utils/receiptParser';
+
+const CATEGORY_COLORS = {
+  Gas: '#F59E0B', Groceries: '#10B981', 'Eating Out': '#F97316',
+  Household: '#6366F1', Other: '#8B5CF6',
+};
+
+export default function DashboardScreen({ navigation }) {
+  const [thisMonth, setThisMonth] = useState([]);
+  const [pendingPhotos, setPendingPhotos] = useState(0);
+  const [recentTx, setRecentTx] = useState([]);
+  const now = new Date();
+
+  useFocusEffect(useCallback(() => {
+    loadData();
+  }, []));
+
+  async function loadData() {
+    const start = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+    const end = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-31`;
+    const txs = await getTransactionsByDateRange(start, end);
+    setThisMonth(txs);
+    const { pendingDeletion } = await checkAndDeleteExpiredPhotos();
+    setPendingPhotos(pendingDeletion?.length || 0);
+    const all = await getAllTransactions();
+    setRecentTx(all.slice(0, 5));
+  }
+
+  const totalThisMonth = thisMonth.reduce((sum, t) => sum + t.amount, 0);
+  const byCategory = CATEGORIES.reduce((acc, cat) => {
+    acc[cat] = thisMonth.filter(t => t.category === cat).reduce((s, t) => s + t.amount, 0);
+    return acc;
+  }, {});
+
+  async function handleExport() {
+    const months = [];
+    for (let i = 0; i < 3; i++) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      months.push({ label: d.toLocaleString('default', { month: 'long', year: 'numeric' }), year: d.getFullYear(), month: d.getMonth() + 1 });
+    }
+    Alert.alert('Export CSV', 'Choose month to export:', [
+      ...months.map(m => ({ text: m.label, onPress: () => doExport(m.year, m.month) })),
+      { text: 'Cancel', style: 'cancel' },
+    ]);
+  }
+
+  async function doExport(year, month) {
+    try {
+      const { count, filename } = await exportMonthlyCSV(year, month);
+      Alert.alert('Export Ready', `${count} transactions exported as ${filename}`);
+    } catch (e) {
+      Alert.alert('Export Failed', e.message);
+    }
+  }
+
+  return (
+    <ScrollView style={s.container}>
+      {pendingPhotos > 0 && (
+        <TouchableOpacity style={s.banner} onPress={() => navigation.navigate('History', { filter: 'pending' })}>
+          <Ionicons name="warning-outline" size={18} color="#92400E" />
+          <Text style={s.bannerText}>{pendingPhotos} receipt photo{pendingPhotos > 1 ? 's' : ''} pending deletion. Tap to review.</Text>
+        </TouchableOpacity>
+      )}
+
+      <View style={s.card}>
+        <Text style={s.cardLabel}>This Month</Text>
+        <Text style={s.totalAmount}>${totalThisMonth.toFixed(2)}</Text>
+        <Text style={s.cardSub}>{thisMonth.length} transactions</Text>
+      </View>
+
+      <View style={s.section}>
+        <Text style={s.sectionTitle}>By Category</Text>
+        {CATEGORIES.map(cat => (
+          byCategory[cat] > 0 ? (
+            <View key={cat} style={s.catRow}>
+              <View style={[s.catDot, { backgroundColor: CATEGORY_COLORS[cat] }]} />
+              <Text style={s.catName}>{cat}</Text>
+              <Text style={s.catAmount}>${byCategory[cat].toFixed(2)}</Text>
+            </View>
+          ) : null
+        ))}
+      </View>
+
+      <View style={s.section}>
+        <Text style={s.sectionTitle}>Recent Transactions</Text>
+        {recentTx.map(tx => (
+          <TouchableOpacity key={tx.id} style={s.txRow}
+            onPress={() => navigation.navigate('TransactionDetail', { id: tx.id })}>
+            <View style={[s.catDot, { backgroundColor: CATEGORY_COLORS[tx.category] || '#999' }]} />
+            <View style={{ flex: 1 }}>
+              <Text style={s.txVendor}>{tx.vendor}</Text>
+              <Text style={s.txDate}>{tx.date} · {tx.category}</Text>
+            </View>
+            <Text style={s.txAmount}>${tx.amount.toFixed(2)}</Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+
+      <TouchableOpacity style={s.exportBtn} onPress={handleExport}>
+        <Ionicons name="mail-outline" size={20} color="#4F46E5" style={{ marginRight: 8 }} />
+        <Text style={s.exportBtnText}>Export Monthly CSV</Text>
+      </TouchableOpacity>
+    </ScrollView>
+  );
+}
+
+const s = StyleSheet.create({
+  container: { flex: 1, backgroundColor: '#f8f9fa' },
+  banner: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#FEF3C7', padding: 12, margin: 16, borderRadius: 8, borderWidth: 1, borderColor: '#F59E0B' },
+  bannerText: { flex: 1, marginLeft: 8, color: '#92400E', fontSize: 13 },
+  card: { backgroundColor: '#4F46E5', margin: 16, borderRadius: 12, padding: 20, alignItems: 'center' },
+  cardLabel: { color: 'rgba(255,255,255,0.8)', fontSize: 14 },
+  totalAmount: { color: '#fff', fontSize: 40, fontWeight: 'bold', marginVertical: 4 },
+  cardSub: { color: 'rgba(255,255,255,0.7)', fontSize: 13 },
+  section: { backgroundColor: '#fff', margin: 16, marginTop: 0, borderRadius: 12, padding: 16 },
+  sectionTitle: { fontSize: 16, fontWeight: '600', color: '#1a1a2e', marginBottom: 12 },
+  catRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 6 },
+  catDot: { width: 10, height: 10, borderRadius: 5, marginRight: 10 },
+  catName: { flex: 1, fontSize: 14, color: '#333' },
+  catAmount: { fontSize: 14, fontWeight: '600', color: '#1a1a2e' },
+  txRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 8, borderTopWidth: 0.5, borderTopColor: '#eee' },
+  txVendor: { fontSize: 14, fontWeight: '500', color: '#1a1a2e' },
+  txDate: { fontSize: 12, color: '#999', marginTop: 1 },
+  txAmount: { fontSize: 14, fontWeight: '600', color: '#1a1a2e' },
+  exportBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', margin: 16, padding: 14, borderRadius: 8, borderWidth: 1.5, borderColor: '#4F46E5' },
+  exportBtnText: { color: '#4F46E5', fontSize: 15, fontWeight: '600' },
+});
+
+
+# ==========================================
+# FILE: src/screens/AddEntryScreen.js
+# ==========================================
+import React, { useState } from 'react';
+import { View, Text, TextInput, TouchableOpacity, StyleSheet, ScrollView, Alert, ActivityIndicator, Image, Platform } from 'react-native';
+import * as ImagePicker from 'expo-image-picker';
+import { Ionicons } from '@expo/vector-icons';
+import { addTransaction } from '../database/db';
+import { parseReceiptImage, CATEGORIES } from '../utils/receiptParser';
+import { saveReceiptPhoto } from '../utils/photoManager';
+
+export default function AddEntryScreen({ navigation }) {
+  const [vendor, setVendor] = useState('');
+  const [amount, setAmount] = useState('');
+  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
+  const [category, setCategory] = useState('Other');
+  const [notes, setNotes] = useState('');
+  const [photoUri, setPhotoUri] = useState(null);
+  const [parsing, setParsing] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  async function handleCamera() {
+    const { status } = await ImagePicker.requestCameraPermissionsAsync();
+    if (status !== 'granted') { Alert.alert('Permission needed', 'Camera permission is required.'); return; }
+    const result = await ImagePicker.launchCameraAsync({ quality: 0.7, base64: false });
+    if (!result.canceled) processPhoto(result.assets[0].uri);
+  }
+
+  async function handleGallery() {
+    const result = await ImagePicker.launchImageLibraryAsync({ quality: 0.7 });
+    if (!result.canceled) processPhoto(result.assets[0].uri);
+  }
+
+  async function processPhoto(uri) {
+    setPhotoUri(uri);
+    setParsing(true);
+    try {
+      const parsed = await parseReceiptImage(uri);
+      if (parsed.vendor) setVendor(parsed.vendor);
+      if (parsed.amount) setAmount(String(parsed.amount));
+      if (parsed.date) setDate(parsed.date);
+      if (parsed.category) setCategory(parsed.category);
+    } catch (e) {
+      Alert.alert('Parse Error', e.message + '\nYou can fill in the details manually.');
+    } finally { setParsing(false); }
+  }
+
+  async function handleSave() {
+    if (!vendor.trim()) { Alert.alert('Required', 'Please enter a vendor name.'); return; }
+    const amt = parseFloat(amount);
+    if (isNaN(amt) || amt <= 0) { Alert.alert('Required', 'Please enter a valid amount.'); return; }
+    if (!date.match(/^\d{4}-\d{2}-\d{2}$/)) { Alert.alert('Required', 'Date must be YYYY-MM-DD format.'); return; }
+
+    setSaving(true);
+    try {
+      let photo_path = null;
+      let photo_delete_after = null;
+      if (photoUri) {
+        const saved = await saveReceiptPhoto(photoUri);
+        photo_path = saved.path;
+        photo_delete_after = saved.deleteAfter;
+      }
+      await addTransaction({ vendor: vendor.trim(), amount: amt, date, category, notes, photo_path, photo_delete_after });
+      Alert.alert('Saved!', 'Transaction added successfully.', [{ text: 'OK', onPress: resetForm }]);
+    } catch (e) {
+      Alert.alert('Save Error', e.message);
+    } finally { setSaving(false); }
+  }
+
+  function resetForm() {
+    setVendor(''); setAmount(''); setDate(new Date().toISOString().split('T')[0]);
+    setCategory('Other'); setNotes(''); setPhotoUri(null);
+  }
+
+  return (
+    <ScrollView style={s.container} keyboardShouldPersistTaps="handled">
+      <View style={s.photoSection}>
+        {photoUri ? (
+          <View>
+            <Image source={{ uri: photoUri }} style={s.photoPreview} />
+            {parsing && <View style={s.parseOverlay}><ActivityIndicator color="#fff" /><Text style={s.parseText}>Reading receipt...</Text></View>}
+            <TouchableOpacity style={s.clearPhoto} onPress={() => setPhotoUri(null)}>
+              <Ionicons name="close-circle" size={28} color="#ef4444" />
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <View style={s.photoButtons}>
+            <TouchableOpacity style={s.photoBtn} onPress={handleCamera}>
+              <Ionicons name="camera-outline" size={28} color="#4F46E5" />
+              <Text style={s.photoBtnText}>Take Photo</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={s.photoBtn} onPress={handleGallery}>
+              <Ionicons name="image-outline" size={28} color="#4F46E5" />
+              <Text style={s.photoBtnText}>Choose Photo</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+      </View>
+
+      <View style={s.form}>
+        <Text style={s.label}>Vendor / Store *</Text>
+        <TextInput style={s.input} value={vendor} onChangeText={setVendor} placeholder="e.g. Whole Foods" />
+
+        <Text style={s.label}>Amount ($) *</Text>
+        <TextInput style={s.input} value={amount} onChangeText={setAmount} placeholder="0.00" keyboardType="decimal-pad" />
+
+        <Text style={s.label}>Date *</Text>
+        <TextInput style={s.input} value={date} onChangeText={setDate} placeholder="YYYY-MM-DD" />
+
+        <Text style={s.label}>Category</Text>
+        <View style={s.catGrid}>
+          {CATEGORIES.map(cat => (
+            <TouchableOpacity key={cat} style={[s.catBtn, category === cat && s.catBtnActive]} onPress={() => setCategory(cat)}>
+              <Text style={[s.catBtnText, category === cat && s.catBtnTextActive]}>{cat}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+
+        <Text style={s.label}>Notes (optional)</Text>
+        <TextInput style={[s.input, s.textArea]} value={notes} onChangeText={setNotes} placeholder="Any additional notes..." multiline numberOfLines={3} />
+
+        <TouchableOpacity style={[s.saveBtn, saving && s.btnDisabled]} onPress={handleSave} disabled={saving}>
+          {saving ? <ActivityIndicator color="#fff" /> : <Text style={s.saveBtnText}>Save Transaction</Text>}
+        </TouchableOpacity>
+      </View>
+    </ScrollView>
+  );
+}
+
+const s = StyleSheet.create({
+  container: { flex: 1, backgroundColor: '#f8f9fa' },
+  photoSection: { backgroundColor: '#fff', margin: 16, borderRadius: 12, overflow: 'hidden', minHeight: 120 },
+  photoButtons: { flexDirection: 'row', padding: 16 },
+  photoBtn: { flex: 1, alignItems: 'center', padding: 20 },
+  photoBtnText: { marginTop: 6, color: '#4F46E5', fontSize: 13, fontWeight: '500' },
+  photoPreview: { width: '100%', height: 200 },
+  parseOverlay: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center' },
+  parseText: { color: '#fff', marginTop: 8 },
+  clearPhoto: { position: 'absolute', top: 8, right: 8 },
+  form: { backgroundColor: '#fff', margin: 16, marginTop: 0, borderRadius: 12, padding: 16 },
+  label: { fontSize: 13, fontWeight: '600', color: '#555', marginTop: 12, marginBottom: 4 },
+  input: { borderWidth: 1, borderColor: '#e5e7eb', borderRadius: 8, padding: 10, fontSize: 15, color: '#1a1a2e' },
+  textArea: { height: 80, textAlignVertical: 'top' },
+  catGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 },
+  catBtn: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 20, borderWidth: 1, borderColor: '#e5e7eb' },
+  catBtnActive: { backgroundColor: '#4F46E5', borderColor: '#4F46E5' },
+  catBtnText: { fontSize: 13, color: '#555' },
+  catBtnTextActive: { color: '#fff', fontWeight: '600' },
+  saveBtn: { backgroundColor: '#4F46E5', padding: 16, borderRadius: 8, alignItems: 'center', marginTop: 20 },
+  btnDisabled: { opacity: 0.6 },
+  saveBtnText: { color: '#fff', fontSize: 16, fontWeight: '600' },
+});
+
+
+# ==========================================
+# FILE: src/screens/HistoryScreen.js
+# ==========================================
+import React, { useState, useCallback } from 'react';
+import { View, Text, FlatList, TouchableOpacity, StyleSheet, TextInput, Alert } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
+import { Ionicons } from '@expo/vector-icons';
+import { getAllTransactions, deleteTransaction } from '../database/db';
+import { deletePhotoFile } from '../utils/photoManager';
+import { CATEGORIES } from '../utils/receiptParser';
+
+const CATEGORY_COLORS = {
+  Gas: '#F59E0B', Groceries: '#10B981', 'Eating Out': '#F97316',
+  Household: '#6366F1', Other: '#8B5CF6',
+};
+
+export default function HistoryScreen({ navigation, route }) {
+  const [transactions, setTransactions] = useState([]);
+  const [search, setSearch] = useState('');
+  const [filterCat, setFilterCat] = useState('All');
+
+  useFocusEffect(useCallback(() => { loadTx(); }, []));
+
+  async function loadTx() {
+    const all = await getAllTransactions();
+    setTransactions(all);
+  }
+
+  const filtered = transactions.filter(tx => {
+    const matchSearch = !search || tx.vendor.toLowerCase().includes(search.toLowerCase());
+    const matchCat = filterCat === 'All' || tx.category === filterCat;
+    const matchPending = route.params?.filter === 'pending' ? tx.photo_scheduled_delete === 1 : true;
+    return matchSearch && matchCat && matchPending;
+  });
+
+  async function handleDelete(tx) {
+    Alert.alert('Delete Transaction', `Delete ${tx.vendor} ($${tx.amount.toFixed(2)})?`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete', style: 'destructive', onPress: async () => {
+          if (tx.photo_path) await deletePhotoFile(tx.photo_path);
+          await deleteTransaction(tx.id);
+          loadTx();
+        }
+      },
+    ]);
+  }
+
+  function renderItem({ item }) {
+    return (
+      <TouchableOpacity style={s.row} onPress={() => navigation.navigate('TransactionDetail', { id: item.id })}>
+        <View style={[s.catDot, { backgroundColor: CATEGORY_COLORS[item.category] || '#999' }]} />
+        <View style={{ flex: 1 }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <Text style={s.vendor}>{item.vendor}</Text>
+            {item.photo_path && !item.photo_protected && item.photo_scheduled_delete === 1 &&
+              <View style={s.badge}><Text style={s.badgeText}>Photo expiring</Text></View>}
+            {item.photo_path && item.photo_protected === 1 &&
+              <Ionicons name="lock-closed" size={12} color="#4F46E5" style={{ marginLeft: 4 }} />}
+          </View>
+          <Text style={s.meta}>{item.date} · {item.category}</Text>
+        </View>
+        <Text style={s.amount}>${item.amount.toFixed(2)}</Text>
+        <TouchableOpacity onPress={() => handleDelete(item)} style={{ paddingLeft: 8 }}>
+          <Ionicons name="trash-outline" size={18} color="#ef4444" />
+        </TouchableOpacity>
+      </TouchableOpacity>
+    );
+  }
+
+  return (
+    <View style={s.container}>
+      <View style={s.searchBar}>
+        <Ionicons name="search-outline" size={18} color="#999" />
+        <TextInput style={s.searchInput} value={search} onChangeText={setSearch} placeholder="Search vendors..." />
+      </View>
+      <View style={s.filters}>
+        {['All', ...CATEGORIES].map(cat => (
+          <TouchableOpacity key={cat} style={[s.filterBtn, filterCat === cat && s.filterBtnActive]} onPress={() => setFilterCat(cat)}>
+            <Text style={[s.filterText, filterCat === cat && s.filterTextActive]}>{cat}</Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+      <FlatList data={filtered} keyExtractor={item => String(item.id)} renderItem={renderItem}
+        ListEmptyComponent={<Text style={s.empty}>No transactions found</Text>} />
+    </View>
+  );
+}
+
+const s = StyleSheet.create({
+  container: { flex: 1, backgroundColor: '#f8f9fa' },
+  searchBar: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#fff', margin: 12, borderRadius: 8, paddingHorizontal: 12, borderWidth: 1, borderColor: '#e5e7eb' },
+  searchInput: { flex: 1, paddingVertical: 10, paddingLeft: 8, fontSize: 15 },
+  filters: { flexDirection: 'row', paddingHorizontal: 12, paddingBottom: 8, gap: 6, flexWrap: 'wrap' },
+  filterBtn: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 14, borderWidth: 1, borderColor: '#e5e7eb', backgroundColor: '#fff' },
+  filterBtnActive: { backgroundColor: '#4F46E5', borderColor: '#4F46E5' },
+  filterText: { fontSize: 12, color: '#555' },
+  filterTextActive: { color: '#fff', fontWeight: '600' },
+  row: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#fff', paddingHorizontal: 16, paddingVertical: 12, borderBottomWidth: 0.5, borderBottomColor: '#f0f0f0' },
+  catDot: { width: 10, height: 10, borderRadius: 5, marginRight: 12 },
+  vendor: { fontSize: 14, fontWeight: '500', color: '#1a1a2e' },
+  meta: { fontSize: 12, color: '#999', marginTop: 1 },
+  amount: { fontSize: 14, fontWeight: '600', color: '#1a1a2e', marginRight: 8 },
+  badge: { backgroundColor: '#FEF3C7', borderRadius: 4, paddingHorizontal: 5, paddingVertical: 1, marginLeft: 6 },
+  badgeText: { fontSize: 10, color: '#92400E' },
+  empty: { textAlign: 'center', color: '#999', marginTop: 40, fontSize: 15 },
+});
+
+
+# ==========================================
+# FILE: src/screens/TransactionDetailScreen.js
+# ==========================================
+import React, { useState, useEffect } from 'react';
+import { View, Text, TextInput, TouchableOpacity, StyleSheet, ScrollView, Alert, Image } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
+import { getAllTransactions, updateTransaction, deleteTransaction } from '../database/db';
+import { protectPhoto, unprotectPhoto, deletePhotoFile } from '../utils/photoManager';
+import { CATEGORIES } from '../utils/receiptParser';
+
+export default function TransactionDetailScreen({ route, navigation }) {
+  const { id } = route.params;
+  const [tx, setTx] = useState(null);
+  const [editing, setEditing] = useState(false);
+  const [vendor, setVendor] = useState('');
+  const [amount, setAmount] = useState('');
+  const [date, setDate] = useState('');
+  const [category, setCategory] = useState('Other');
+  const [notes, setNotes] = useState('');
+
+  useEffect(() => { loadTx(); }, []);
+
+  async function loadTx() {
+    const all = await getAllTransactions();
+    const found = all.find(t => t.id === id);
+    if (found) {
+      setTx(found);
+      setVendor(found.vendor); setAmount(String(found.amount));
+      setDate(found.date); setCategory(found.category); setNotes(found.notes || '');
+    }
+  }
+
+  async function handleSave() {
+    const amt = parseFloat(amount);
+    if (!vendor.trim() || isNaN(amt)) { Alert.alert('Invalid', 'Check vendor and amount.'); return; }
+    await updateTransaction(id, { vendor: vendor.trim(), amount: amt, date, category, notes });
+    setEditing(false);
+    loadTx();
+  }
+
+  async function handleDeleteTx() {
+    Alert.alert('Delete', 'Delete this transaction permanently?', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete', style: 'destructive', onPress: async () => {
+          if (tx.photo_path) await deletePhotoFile(tx.photo_path);
+          await deleteTransaction(id);
+          navigation.goBack();
+        }
+      },
+    ]);
+  }
+
+  async function handleProtectPhoto() {
+    await protectPhoto(id);
+    loadTx();
+    Alert.alert('Photo Protected', 'This receipt photo will not be auto-deleted.');
+  }
+
+  async function handleUnprotectPhoto() {
+    await unprotectPhoto(id, tx.created_at);
+    loadTx();
+    Alert.alert('Protection Removed', 'This photo will be auto-deleted 5 weeks after capture.');
+  }
+
+  async function handleDeletePhoto() {
+    Alert.alert('Delete Photo', 'Delete this receipt photo now?', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete', style: 'destructive', onPress: async () => {
+          await deletePhotoFile(tx.photo_path);
+          await updateTransaction(id, { vendor: tx.vendor, amount: tx.amount, date: tx.date, category: tx.category, notes: tx.notes });
+          loadTx();
+        }
+      },
+    ]);
+  }
+
+  if (!tx) return <View style={s.center}><Text>Loading...</Text></View>;
+
+  return (
+    <ScrollView style={s.container}>
+      {tx.photo_path && (
+        <View style={s.photoSection}>
+          <Image source={{ uri: tx.photo_path }} style={s.photo} resizeMode="contain" />
+          {tx.photo_scheduled_delete === 1 && !tx.photo_protected &&
+            <View style={s.deleteBanner}>
+              <Ionicons name="warning-outline" size={16} color="#92400E" />
+              <Text style={s.deleteBannerText}>Scheduled for deletion after {tx.photo_delete_after?.split('T')[0]}</Text>
+            </View>
+          }
+          <View style={s.photoActions}>
+            {tx.photo_protected ? (
+              <TouchableOpacity style={s.photoBtn} onPress={handleUnprotectPhoto}>
+                <Ionicons name="lock-open-outline" size={16} color="#4F46E5" />
+                <Text style={s.photoBtnText}>Unprotect</Text>
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity style={s.photoBtn} onPress={handleProtectPhoto}>
+                <Ionicons name="lock-closed-outline" size={16} color="#4F46E5" />
+                <Text style={s.photoBtnText}>Keep Forever</Text>
+              </TouchableOpacity>
+            )}
+            <TouchableOpacity style={[s.photoBtn, s.photoBtnDanger]} onPress={handleDeletePhoto}>
+              <Ionicons name="trash-outline" size={16} color="#ef4444" />
+              <Text style={[s.photoBtnText, { color: '#ef4444' }]}>Delete Photo</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+
+      <View style={s.card}>
+        {editing ? (
+          <>
+            <Text style={s.label}>Vendor</Text>
+            <TextInput style={s.input} value={vendor} onChangeText={setVendor} />
+            <Text style={s.label}>Amount</Text>
+            <TextInput style={s.input} value={amount} onChangeText={setAmount} keyboardType="decimal-pad" />
+            <Text style={s.label}>Date</Text>
+            <TextInput style={s.input} value={date} onChangeText={setDate} />
+            <Text style={s.label}>Category</Text>
+            <View style={s.catGrid}>
+              {CATEGORIES.map(cat => (
+                <TouchableOpacity key={cat} style={[s.catBtn, category === cat && s.catBtnActive]} onPress={() => setCategory(cat)}>
+                  <Text style={[s.catBtnText, category === cat && s.catBtnTextActive]}>{cat}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            <Text style={s.label}>Notes</Text>
+            <TextInput style={[s.input, s.textArea]} value={notes} onChangeText={setNotes} multiline />
+            <View style={s.editBtns}>
+              <TouchableOpacity style={s.cancelBtn} onPress={() => setEditing(false)}>
+                <Text style={s.cancelBtnText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={s.saveBtn} onPress={handleSave}>
+                <Text style={s.saveBtnText}>Save</Text>
+              </TouchableOpacity>
+            </View>
+          </>
+        ) : (
+          <>
+            <View style={s.row}><Text style={s.fieldLabel}>Vendor</Text><Text style={s.fieldValue}>{tx.vendor}</Text></View>
+            <View style={s.row}><Text style={s.fieldLabel}>Amount</Text><Text style={s.fieldValue}>${tx.amount.toFixed(2)}</Text></View>
+            <View style={s.row}><Text style={s.fieldLabel}>Date</Text><Text style={s.fieldValue}>{tx.date}</Text></View>
+            <View style={s.row}><Text style={s.fieldLabel}>Category</Text><Text style={s.fieldValue}>{tx.category}</Text></View>
+            {tx.notes ? <View style={s.row}><Text style={s.fieldLabel}>Notes</Text><Text style={s.fieldValue}>{tx.notes}</Text></View> : null}
+            <View style={s.editBtns}>
+              <TouchableOpacity style={s.editBtn} onPress={() => setEditing(true)}>
+                <Ionicons name="pencil-outline" size={16} color="#4F46E5" />
+                <Text style={s.editBtnText}>Edit</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={s.deleteBtn} onPress={handleDeleteTx}>
+                <Ionicons name="trash-outline" size={16} color="#ef4444" />
+                <Text style={s.deleteBtnText}>Delete</Text>
+              </TouchableOpacity>
+            </View>
+          </>
+        )}
+      </View>
+    </ScrollView>
+  );
+}
+
+const s = StyleSheet.create({
+  container: { flex: 1, backgroundColor: '#f8f9fa' },
+  center: { flex: 1, justifyContent: 'center', alignItems: 'center' },
+  photoSection: { backgroundColor: '#000', marginBottom: 0 },
+  photo: { width: '100%', height: 220 },
+  deleteBanner: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#FEF3C7', padding: 8, paddingHorizontal: 12 },
+  deleteBannerText: { marginLeft: 6, fontSize: 12, color: '#92400E', flex: 1 },
+  photoActions: { flexDirection: 'row', backgroundColor: '#fff', borderBottomWidth: 0.5, borderBottomColor: '#eee' },
+  photoBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', padding: 10, gap: 4 },
+  photoBtnDanger: { borderLeftWidth: 0.5, borderLeftColor: '#eee' },
+  photoBtnText: { fontSize: 13, color: '#4F46E5', fontWeight: '500' },
+  card: { backgroundColor: '#fff', margin: 16, borderRadius: 12, padding: 16 },
+  row: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 10, borderBottomWidth: 0.5, borderBottomColor: '#f0f0f0' },
+  fieldLabel: { fontSize: 14, color: '#999' },
+  fieldValue: { fontSize: 14, fontWeight: '500', color: '#1a1a2e', maxWidth: '60%', textAlign: 'right' },
+  label: { fontSize: 13, fontWeight: '600', color: '#555', marginTop: 12, marginBottom: 4 },
+  input: { borderWidth: 1, borderColor: '#e5e7eb', borderRadius: 8, padding: 10, fontSize: 15 },
+  textArea: { height: 70, textAlignVertical: 'top' },
+  catGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  catBtn: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 16, borderWidth: 1, borderColor: '#e5e7eb' },
+  catBtnActive: { backgroundColor: '#4F46E5', borderColor: '#4F46E5' },
+  catBtnText: { fontSize: 12, color: '#555' },
+  catBtnTextActive: { color: '#fff' },
+  editBtns: { flexDirection: 'row', gap: 10, marginTop: 16 },
+  editBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', padding: 10, borderRadius: 8, borderWidth: 1, borderColor: '#4F46E5', gap: 4 },
+  editBtnText: { color: '#4F46E5', fontWeight: '500' },
+  deleteBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', padding: 10, borderRadius: 8, borderWidth: 1, borderColor: '#ef4444', gap: 4 },
+  deleteBtnText: { color: '#ef4444', fontWeight: '500' },
+  cancelBtn: { flex: 1, padding: 12, borderRadius: 8, borderWidth: 1, borderColor: '#e5e7eb', alignItems: 'center' },
+  cancelBtnText: { color: '#555' },
+  saveBtn: { flex: 1, padding: 12, borderRadius: 8, backgroundColor: '#4F46E5', alignItems: 'center' },
+  saveBtnText: { color: '#fff', fontWeight: '600' },
+});
+
+
+# ==========================================
+# FILE: src/screens/ReportsScreen.js
+# ==========================================
+import React, { useState, useCallback } from 'react';
+import { View, Text, ScrollView, StyleSheet, TouchableOpacity, Dimensions } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
+import { BarChart, PieChart } from 'react-native-chart-kit';
+import { getTransactionsByDateRange } from '../database/db';
+import { CATEGORIES } from '../utils/receiptParser';
+
+const W = Dimensions.get('window').width - 32;
+const COLORS = ['#F59E0B', '#10B981', '#F97316', '#6366F1', '#8B5CF6'];
+const PERIODS = ['This Month', 'Last Month', 'Last 3 Months', 'This Year'];
+
+function getDateRange(period) {
+  const now = new Date();
+  const y = now.getFullYear(), m = now.getMonth();
+  if (period === 'This Month') return [`${y}-${String(m+1).padStart(2,'0')}-01`, `${y}-${String(m+1).padStart(2,'0')}-31`];
+  if (period === 'Last Month') { const lm = m === 0 ? 12 : m; const ly = m === 0 ? y-1 : y; return [`${ly}-${String(lm).padStart(2,'0')}-01`, `${ly}-${String(lm).padStart(2,'0')}-31`]; }
+  if (period === 'Last 3 Months') { const d = new Date(y, m-2, 1); return [`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-01`, `${y}-${String(m+1).padStart(2,'0')}-31`]; }
+  return [`${y}-01-01`, `${y}-12-31`];
+}
+
+export default function ReportsScreen() {
+  const [period, setPeriod] = useState('This Month');
+  const [transactions, setTransactions] = useState([]);
+
+  useFocusEffect(useCallback(() => { loadData(); }, [period]));
+
+  async function loadData() {
+    const [start, end] = getDateRange(period);
+    const txs = await getTransactionsByDateRange(start, end);
+    setTransactions(txs);
+  }
+
+  const total = transactions.reduce((s, t) => s + t.amount, 0);
+  const byCategory = CATEGORIES.map((cat, i) => ({
+    name: cat,
+    amount: transactions.filter(t => t.category === cat).reduce((s, t) => s + t.amount, 0),
+    color: COLORS[i],
+    legendFontColor: '#555',
+    legendFontSize: 13,
+  })).filter(c => c.amount > 0);
+
+  const chartConfig = {
+    backgroundColor: '#fff', backgroundGradientFrom: '#fff', backgroundGradientTo: '#fff',
+    color: (opacity = 1) => `rgba(79, 70, 229, ${opacity})`,
+    labelColor: () => '#555',
+    barPercentage: 0.7,
+  };
+
+  return (
+    <ScrollView style={s.container}>
+      <View style={s.periodRow}>
+        {PERIODS.map(p => (
+          <TouchableOpacity key={p} style={[s.periodBtn, period === p && s.periodBtnActive]} onPress={() => setPeriod(p)}>
+            <Text style={[s.periodText, period === p && s.periodTextActive]}>{p}</Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+
+      <View style={s.summaryCard}>
+        <Text style={s.summaryLabel}>Total Spending</Text>
+        <Text style={s.summaryTotal}>${total.toFixed(2)}</Text>
+        <Text style={s.summaryPeriod}>{period} · {transactions.length} transactions</Text>
+      </View>
+
+      {byCategory.length > 0 && (
+        <View style={s.chartCard}>
+          <Text style={s.chartTitle}>By Category</Text>
+          <PieChart
+            data={byCategory}
+            width={W}
+            height={180}
+            chartConfig={chartConfig}
+            accessor="amount"
+            backgroundColor="transparent"
+            paddingLeft="8"
+            hasLegend
+          />
+        </View>
+      )}
+
+      {byCategory.length > 0 && (
+        <View style={s.chartCard}>
+          <Text style={s.chartTitle}>Spending Breakdown</Text>
+          <BarChart
+            data={{
+              labels: byCategory.map(c => c.name.split(' ')[0]),
+              datasets: [{ data: byCategory.map(c => c.amount) }],
+            }}
+            width={W}
+            height={200}
+            chartConfig={chartConfig}
+            style={{ borderRadius: 8 }}
+            showValuesOnTopOfBars
+            fromZero
+          />
+        </View>
+      )}
+
+      {byCategory.length === 0 &&
+        <Text style={s.empty}>No transactions for this period</Text>}
+
+      <View style={s.tableCard}>
+        <Text style={s.chartTitle}>Category Totals</Text>
+        {byCategory.map((cat, i) => (
+          <View key={cat.name} style={s.tableRow}>
+            <View style={[s.dot, { backgroundColor: cat.color }]} />
+            <Text style={s.catName}>{cat.name}</Text>
+            <Text style={s.catPct}>{total > 0 ? ((cat.amount / total) * 100).toFixed(0) : 0}%</Text>
+            <Text style={s.catAmt}>${cat.amount.toFixed(2)}</Text>
+          </View>
+        ))}
+      </View>
+    </ScrollView>
+  );
+}
+
+const s = StyleSheet.create({
+  container: { flex: 1, backgroundColor: '#f8f9fa' },
+  periodRow: { flexDirection: 'row', flexWrap: 'wrap', padding: 12, gap: 6 },
+  periodBtn: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 16, borderWidth: 1, borderColor: '#e5e7eb', backgroundColor: '#fff' },
+  periodBtnActive: { backgroundColor: '#4F46E5', borderColor: '#4F46E5' },
+  periodText: { fontSize: 12, color: '#555' },
+  periodTextActive: { color: '#fff', fontWeight: '600' },
+  summaryCard: { backgroundColor: '#4F46E5', margin: 16, marginTop: 4, borderRadius: 12, padding: 20, alignItems: 'center' },
+  summaryLabel: { color: 'rgba(255,255,255,0.8)', fontSize: 14 },
+  summaryTotal: { color: '#fff', fontSize: 36, fontWeight: 'bold', marginVertical: 4 },
+  summaryPeriod: { color: 'rgba(255,255,255,0.7)', fontSize: 13 },
+  chartCard: { backgroundColor: '#fff', margin: 16, marginTop: 0, borderRadius: 12, padding: 16 },
+  chartTitle: { fontSize: 15, fontWeight: '600', color: '#1a1a2e', marginBottom: 12 },
+  tableCard: { backgroundColor: '#fff', margin: 16, marginTop: 0, borderRadius: 12, padding: 16, marginBottom: 32 },
+  tableRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 8, borderTopWidth: 0.5, borderTopColor: '#f0f0f0' },
+  dot: { width: 10, height: 10, borderRadius: 5, marginRight: 10 },
+  catName: { flex: 1, fontSize: 14, color: '#333' },
+  catPct: { fontSize: 13, color: '#999', marginRight: 12 },
+  catAmt: { fontSize: 14, fontWeight: '600', color: '#1a1a2e', minWidth: 70, textAlign: 'right' },
+  empty: { textAlign: 'center', color: '#999', marginTop: 60, fontSize: 15 },
+});
